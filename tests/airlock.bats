@@ -87,7 +87,8 @@ teardown() {
   proj="$HOME/proj"
   mkdir -p "$proj/node_modules" "$proj/.aws" "$proj/sub"
   touch "$proj/.env" "$proj/.env.local" "$proj/.env.example"
-  touch "$proj/id_ed25519" "$proj/id_ed25519.pub"
+  touch "$proj/id_ed25519" "$proj/id_ed25519.pub" "$proj/id_utils.py"
+  touch "$proj/kubeconfig" "$proj/my-kubeconfig.yaml"
   touch "$proj/sub/cert.pem" "$proj/node_modules/.env"
 
   run scan_sensitive "$proj"
@@ -96,11 +97,14 @@ teardown() {
   [[ "$output" == *"$proj/.env"* ]]
   [[ "$output" == *"$proj/.env.local"* ]]
   [[ "$output" == *"$proj/id_ed25519"* ]]
+  [[ "$output" == *"$proj/kubeconfig"* ]]
+  [[ "$output" == *"$proj/my-kubeconfig.yaml"* ]]
   [[ "$output" == *"$proj/sub/cert.pem"* ]]
   [[ "$output" == *"$proj/.aws"* ]]
 
   [[ "$output" != *".env.example"* ]]
   [[ "$output" != *"id_ed25519.pub"* ]]
+  [[ "$output" != *"id_utils.py"* ]]
   [[ "$output" != *"node_modules"* ]]
 
   # Masking .env hides it from scan_sensitive
@@ -139,4 +143,12 @@ EOF
   run "$BATS_TEST_DIRNAME/../airlock" --help
   [ "$status" -eq 0 ]
   [[ "$output" == *"--turbo"* ]]
+}
+
+@test "embedded lists and Dockerfile stay in sync with source files" {
+  out="$TEST_TMP/airlock.standalone"
+  run "$BATS_TEST_DIRNAME/../scripts/build-standalone.sh" "$out"
+  [ "$status" -eq 0 ]
+  run diff -u "$BATS_TEST_DIRNAME/../airlock" "$out"
+  [ "$status" -eq 0 ]
 }

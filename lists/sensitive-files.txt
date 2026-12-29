@@ -23,8 +23,6 @@ id_rsa
 id_dsa
 id_ecdsa
 id_ed25519
-id_*
-!id_*.pub
 
 # Auth & credential files
 .netrc
@@ -42,7 +40,6 @@ secrets.*
 *.secrets
 *.token
 *.tfvars
-kubeconfig
 *kubeconfig*
 htpasswd
 .htpasswd
