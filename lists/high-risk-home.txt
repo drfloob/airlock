@@ -1,0 +1,25 @@
+# High-risk paths relative to $HOME.
+# airlock refuses to mount these (or a parent containing them unmasked) unless
+# --really-allow-access-to-secure-files is passed.
+# One path per line; blank lines and # comments are ignored.
+
+.ssh
+.gnupg
+.pki
+.docker
+.mozilla
+.gemini
+.claude
+.aws
+.kube
+.azure
+.config/gcloud
+.config/gh
+.password-store
+.terraform.d
+.vault-token
+.git-credentials
+.netrc
+.pypirc
+.npmrc
+Library/Keychains

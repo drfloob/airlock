@@ -1,0 +1,15 @@
+# Sensitive directory names scanned recursively inside mounted folders.
+# Matched directories are offered for empty read-only tmpfs masking.
+# One glob/name per line; blank lines and # comments are ignored.
+
+.ssh
+.gnupg
+.aws
+.kube
+.azure
+.gcloud
+.terraform
+.vercel
+.netlify
+.secrets
+secrets

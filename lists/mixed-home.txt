@@ -1,0 +1,9 @@
+# Mixed-risk directories relative to $HOME.
+# May contain passwords, API keys, or session tokens alongside normal data.
+# airlock prompts interactively (or requires --allow-sensitive) when mounting
+# inside these or when they appear inside a mounted folder.
+# One path per line; blank lines and # comments are ignored.
+
+.config
+.local
+.cache

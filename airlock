@@ -1,0 +1,796 @@
+#!/usr/bin/env bash
+# Run Antigravity CLI (agy) in a sandboxed container that can write to one
+# folder and nothing else of yours.
+set -euo pipefail
+
+VERSION="0.2.0"
+
+usage() {
+  cat <<'EOF'
+Usage:
+  airlock [options] [folder] [-- agy arguments]
+  airlock ps
+  airlock attach [container]
+  airlock stop [container | --all]
+
+  folder          folder agy may change (default: the current one). It is
+                  /workspace in the container, and conversations start there.
+  -r, --read DIR  also show DIR, read-only, at its usual path (repeatable)
+  -m, --mask PATH hide PATH with an empty read-only overlay (repeatable;
+                  relative to folder, or an absolute path)
+  -p, --port N    open container port N at http://127.0.0.1:N (repeatable)
+  -d, --detach    run in the background and print the web link
+  --turbo         skip command approval prompts (--dangerously-skip-permissions)
+  --ask           ask before running commands (default; overrides AIRLOCK_TURBO)
+  --allow-sensitive
+                  skip prompts and allow mixed-risk folders and detected files
+  --really-allow-access-to-secure-files
+                  allow access to high-risk folders (.ssh, .gnupg, agy state, etc.)
+  --local         no Remote Control: this terminal only
+  --shell         start bash instead of agy
+  --image NAME    container image to run (default: airlock, or AIRLOCK_IMAGE)
+  --network NET   container network mode (e.g. a restricted egress network)
+  --build         rebuild the image with the newest agy, then exit
+  --version       print version and exit
+  -h, --help      this text
+
+Subcommands:
+  ps              list running airlock containers
+  attach [NAME]   attach to a running container (auto-selects if only one)
+  stop [NAME]     stop a running container (or --all to stop every airlock)
+
+The session also appears at https://antigravity.google.com and in the Antigravity
+app. Ctrl-P Ctrl-Q leaves it running without this terminal.
+
+First time, sign in:
+  airlock . -- login --no-browser
+
+Examples:
+  airlock ~/projects/my-app
+  airlock --turbo ~/projects/my-app
+  airlock -p 8000 ~/projects/my-app
+  airlock -d ~/projects/my-app
+  airlock . -- --continue
+
+Environment (also configurable in ~/.config/airlock/config as KEY=VALUE):
+  DOCKER               container command (auto-detects docker or podman)
+  AIRLOCK_STATE        login, settings and history (default: ~/.local/share/airlock)
+  AIRLOCK_IMAGE        container image name (default: airlock)
+  AIRLOCK_TURBO        set to 1 to enable --turbo by default
+  AIRLOCK_LOCAL        set to 1 to enable --local by default
+  AIRLOCK_NETWORK      default container network (same as --network)
+  AIRLOCK_DOCKER_ARGS  extra flags passed to docker/podman run (e.g. "--memory 4g")
+EOF
+}
+
+die() { echo "airlock: $*" >&2; exit 1; }
+
+# Portable realpath for existing files/dirs (macOS & Linux, Bash 3.2+).
+resolve_existing() {
+  local target=$1 dir base link hops=0
+  [[ -e $target || -L $target ]] || return 1
+  while [[ -L $target ]]; do
+    ((++hops <= 40)) || return 1
+    dir=$(dirname -- "$target")
+    link=$(readlink -- "$target") || return 1
+    if [[ $link == /* ]]; then
+      target=$link
+    else
+      target=$dir/$link
+    fi
+  done
+  [[ -e $target ]] || return 1
+  if [[ -d $target ]]; then
+    (cd -P -- "$target" 2>/dev/null && pwd -P)
+  else
+    dir=$(dirname -- "$target")
+    base=$(basename -- "$target")
+    dir=$(cd -P -- "$dir" 2>/dev/null && pwd -P) || return 1
+    if [[ $dir == / ]]; then
+      printf '/%s\n' "$base"
+    else
+      printf '%s/%s\n' "$dir" "$base"
+    fi
+  fi
+}
+
+# Portable realpath -m (resolves existing prefix, preserves missing suffix).
+resolve_missing() {
+  local p=$1 suffix="" parent base resolved
+  [[ $p == /* ]] || p=$PWD/$p
+  while [[ ! -e $p && ! -L $p && $p != / ]]; do
+    base=$(basename -- "$p")
+    parent=$(dirname -- "$p")
+    if [[ -z $suffix ]]; then
+      suffix=$base
+    else
+      suffix=$base/$suffix
+    fi
+    [[ $parent == "$p" ]] && break
+    p=$parent
+  done
+  resolved=$(resolve_existing "$p") || resolved=$p
+  if [[ -z $suffix ]]; then
+    printf '%s\n' "$resolved"
+  elif [[ $resolved == / ]]; then
+    printf '/%s\n' "$suffix"
+  else
+    printf '%s/%s\n' "$resolved" "$suffix"
+  fi
+}
+
+# Load safe KEY=VALUE pairs from ~/.config/airlock/config without executing it.
+# Environment variables take precedence over the config file.
+load_config() {
+  local cfg="${XDG_CONFIG_HOME:-$HOME/.config}/airlock/config"
+  [[ -f $cfg ]] || return 0
+  local line key val
+  while IFS= read -r line || [[ -n $line ]]; do
+    line=${line%%#*}
+    line=$(printf '%s' "$line" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    [[ -n $line && $line == *=* ]] || continue
+    key=${line%%=*}
+    val=${line#*=}
+    key=$(printf '%s' "$key" | sed 's/[[:space:]]*$//')
+    val=$(printf '%s' "$val" | sed 's/^[[:space:]]*//')
+    # Strip matching single or double quotes around value.
+    if [[ $val == \"*\" && $val == *\" ]] || [[ $val == \'*\' && $val == *\' ]]; then
+      val=${val:1:${#val}-2}
+    fi
+    case $key in
+      DOCKER|AIRLOCK_STATE|AIRLOCK_IMAGE|AIRLOCK_TURBO|AIRLOCK_LOCAL|AIRLOCK_NETWORK|AIRLOCK_DOCKER_ARGS)
+        if [[ -z ${!key+x} ]]; then
+          printf -v "$key" '%s' "$val"
+        fi
+        ;;
+    esac
+  done <"$cfg"
+}
+
+# Detect docker or podman and populate the `docker` command array and `is_podman`.
+init_runtime() {
+  is_podman=0
+  if [[ -n ${DOCKER:-} ]]; then
+    read -ra docker <<<"$DOCKER"
+  elif command -v docker >/dev/null 2>&1; then
+    docker=(docker)
+  elif command -v podman >/dev/null 2>&1; then
+    docker=(podman)
+  else
+    die "neither docker nor podman found in PATH (set DOCKER=... to specify one)"
+  fi
+  if "${docker[@]}" --version 2>/dev/null | grep -qi podman; then
+    is_podman=1
+  fi
+}
+
+# Read non-empty, non-comment lines from $1 (file) or fallback function $2.
+read_list() {
+  local file=$1 fallback=$2 line
+  if [[ -f $file ]]; then
+    while IFS= read -r line || [[ -n $line ]]; do
+      line=${line%%#*}
+      line=$(printf '%s' "$line" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+      [[ -n $line ]] && printf '%s\n' "$line"
+    done <"$file"
+  else
+    "$fallback" | while IFS= read -r line || [[ -n $line ]]; do
+      line=${line%%#*}
+      line=$(printf '%s' "$line" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+      [[ -n $line ]] && printf '%s\n' "$line"
+    done
+  fi
+}
+
+# --- BEGIN EMBEDDED high-risk-home ---
+embedded_high_risk_home() {
+  cat <<'EOF'
+.ssh
+.gnupg
+.pki
+.docker
+.mozilla
+.gemini
+.claude
+.aws
+.kube
+.azure
+.config/gcloud
+.config/gh
+.password-store
+.terraform.d
+.vault-token
+.git-credentials
+.netrc
+.pypirc
+.npmrc
+Library/Keychains
+EOF
+}
+# --- END EMBEDDED high-risk-home ---
+
+# --- BEGIN EMBEDDED mixed-home ---
+embedded_mixed_home() {
+  cat <<'EOF'
+.config
+.local
+.cache
+EOF
+}
+# --- END EMBEDDED mixed-home ---
+
+# --- BEGIN EMBEDDED sensitive-dirs ---
+embedded_sensitive_dirs() {
+  cat <<'EOF'
+.ssh
+.gnupg
+.aws
+.kube
+.azure
+.gcloud
+.terraform
+.vercel
+.netlify
+.secrets
+secrets
+EOF
+}
+# --- END EMBEDDED sensitive-dirs ---
+
+# --- BEGIN EMBEDDED sensitive-files ---
+embedded_sensitive_files() {
+  cat <<'EOF'
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+!.env.dist
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.kdbx
+id_rsa
+id_dsa
+id_ecdsa
+id_ed25519
+id_*
+!id_*.pub
+.netrc
+.pgpass
+.pypirc
+.npmrc
+.git-credentials
+credentials
+credentials.json
+service-account*.json
+auth.json
+token.json
+secrets.*
+*.secret
+*.secrets
+*.token
+*.tfvars
+kubeconfig
+*kubeconfig*
+htpasswd
+.htpasswd
+EOF
+}
+# --- END EMBEDDED sensitive-files ---
+
+# --- BEGIN EMBEDDED Dockerfile ---
+embedded_dockerfile() {
+  cat <<'EOF'
+FROM node:22-slim
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl wget git openssh-client tzdata \
+    ripgrep fd-find jq less vim-tiny procps file \
+    unzip xz-utils zip \
+    python3 python3-venv python3-pip \
+    build-essential \
+    && rm -rf /var/lib/apt/lists/*
+
+# Google's installer checks the download's SHA-512. The binary belongs to root, so
+# agy cannot replace itself: updates come from "airlock --build".
+RUN curl -fsSL https://antigravity.google/cli/install.sh -o /tmp/install.sh \
+    && bash /tmp/install.sh --dir /usr/local/bin \
+    && rm /tmp/install.sh \
+    && chmod 755 /usr/local/bin/agy \
+    && agy --version
+
+# agy keeps its login and settings in ~/.gemini, so home is the mounted state folder.
+ENV HOME=/config
+
+# The launcher runs as your own uid, which may not be node's 1000.
+RUN mkdir -p /config && chmod 1777 /config
+
+USER node
+ENTRYPOINT ["agy"]
+EOF
+}
+# --- END EMBEDDED Dockerfile ---
+
+build() {
+  if [[ -f $here/Dockerfile ]]; then
+    "${docker[@]}" build "$@" -t "$image" "$here"
+  else
+    embedded_dockerfile | "${docker[@]}" build "$@" -t "$image" -
+  fi
+}
+
+# Return 0 if path $1 is equal to or inside path $2.
+is_within() {
+  [[ $1/ == "$2"/* ]]
+}
+
+# Return 0 if path $1 is already covered by any mask in mask_paths.
+is_masked() {
+  local p=$1 m
+  for m in ${mask_paths[@]+"${mask_paths[@]}"}; do
+    is_within "$p" "$m" && return 0
+  done
+  return 1
+}
+
+# Resolve a user-supplied mask path relative to workspace dir $2 (or absolute).
+resolve_mask_path() {
+  local p=$1 base=$2
+  [[ $p == /* ]] || p=$base/$p
+  p=$(resolve_existing "$p") || die "no such mask path: $1"
+  [[ $p != *[,:]* ]] || die "mask paths with ',' or ':' are not supported: $p"
+  printf '%s\n' "$p"
+}
+
+# Print the real path of a folder, refusing structural/system paths and enforcing
+# the secure vs. mixed folder tiers.
+check_folder() {
+  local dir home rel s
+  dir=$(resolve_existing "$1") || die "no such folder: $1"
+  home=$(resolve_missing "$HOME")
+  [[ -d $dir ]] || die "not a folder: $dir"
+  [[ $dir != *[,:]* ]] || die "folder names with ',' or ':' are not supported: $dir"
+  [[ $dir != / && $home/ != "$dir"/* ]] || die "refusing $dir: it contains your whole home folder"
+  case $dir in
+    /etc|/etc/*|/usr|/usr/*|/bin|/boot|/boot/*|/dev|/dev/*|/proc|/proc/*|/sys|/sys/*|/run|/run/*|/var|/root|/config|/config/*|/private/etc|/private/etc/*)
+      die "refusing system folder $dir" ;;
+  esac
+
+  # High-risk secure paths: require --really-allow-access-to-secure-files
+  # (unless strictly contained inside $dir and already masked).
+  local high_risk=()
+  while IFS= read -r rel; do
+    [[ -n $rel ]] && high_risk+=("$home/$rel")
+  done < <(read_list "$here/lists/high-risk-home.txt" embedded_high_risk_home)
+  high_risk+=("$(resolve_missing "$state")")
+
+  for s in "${high_risk[@]}"; do
+    if is_within "$dir" "$s"; then
+      ((allow_secure)) || die "refusing $dir: inside high-risk path $s (pass --really-allow-access-to-secure-files to override)"
+    elif is_within "$s" "$dir"; then
+      if ((!allow_secure)) && ! is_masked "$s"; then
+        die "refusing $dir: contains high-risk path $s (pass --mask ${s#"$dir"/} to hide it, or --really-allow-access-to-secure-files to expose it)"
+      fi
+    fi
+  done
+
+  # Mixed-risk folders: if $dir itself is inside one, prompt [y/N] unless
+  # --allow-sensitive is set. Contained mixed folders are handled by the scan.
+  while IFS= read -r rel; do
+    [[ -n $rel ]] || continue
+    s="$home/$rel"
+    if is_within "$dir" "$s"; then
+      if ((!allow_sensitive)); then
+        if [[ -t 0 ]]; then
+          local reply
+          printf 'airlock: %s is inside %s (may hold passwords, keys or logins).\nContinue? [y/N] ' "$dir" "$s" >&2
+          read -r reply || true
+          [[ $reply == [yY] || $reply == [yY][eE][sS] ]] || die "aborted"
+        else
+          die "refusing $dir: inside $s (run interactively or pass --allow-sensitive)"
+        fi
+      fi
+    fi
+  done < <(read_list "$here/lists/mixed-home.txt" embedded_mixed_home)
+  printf '%s\n' "$dir"
+}
+
+# Deterministically scan $1 for sensitive subfolders and filenames.
+# Prints unique absolute paths, sorted.
+scan_sensitive() {
+  local root=$1 home rel s p pat
+  local dir_expr=() file_inc=() file_exc=()
+  home=$(resolve_missing "$HOME")
+
+  while IFS= read -r pat; do
+    [[ -n $pat ]] || continue
+    ((${#dir_expr[@]})) && dir_expr+=(-o)
+    dir_expr+=(-name "$pat")
+  done < <(read_list "$here/lists/sensitive-dirs.txt" embedded_sensitive_dirs)
+
+  while IFS= read -r pat; do
+    [[ -n $pat ]] || continue
+    if [[ $pat == !* ]]; then
+      file_exc+=(! -name "${pat#!}")
+    else
+      ((${#file_inc[@]})) && file_inc+=(-o)
+      file_inc+=(-name "$pat")
+    fi
+  done < <(read_list "$here/lists/sensitive-files.txt" embedded_sensitive_files)
+
+  {
+    while IFS= read -r rel; do
+      [[ -n $rel ]] || continue
+      s="$home/$rel"
+      if is_within "$s" "$root" && [[ $s != "$root" && -e $s ]]; then
+        printf '%s\n' "$s"
+      fi
+    done < <(read_list "$here/lists/mixed-home.txt" embedded_mixed_home)
+
+    if ((${#dir_expr[@]} && ${#file_inc[@]})); then
+      find "$root" -maxdepth 5 \
+        \( -name .git -o -name node_modules -o -name .venv -o -name venv -o -name __pycache__ -o -name target -o -name dist -o -name build \) -prune -o \
+        \( \
+          \( -type d \( "${dir_expr[@]}" \) -print -prune \) -o \
+          \( -type f \( "${file_inc[@]}" \) ${file_exc[@]+"${file_exc[@]}"} -print \) \
+        \) 2>/dev/null
+    fi
+  } | sort -u | while IFS= read -r p; do
+    [[ -n $p && $p != "$root" ]] || continue
+    is_masked "$p" && continue
+    printf '%s\n' "$p"
+  done
+}
+
+# Scan a mounted folder $1 for sensitive paths, present findings interactively,
+# and append chosen masks to mask_paths.
+prompt_scan_masks() {
+  local root=$1 found=() p i kind rel choice sel tok
+  ((allow_sensitive)) && return 0
+
+  while IFS= read -r p; do
+    [[ -n $p ]] && found+=("$p")
+  done < <(scan_sensitive "$root")
+
+  ((${#found[@]})) || return 0
+
+  printf '\nairlock: found potential sensitive paths in %s:\n' "$root" >&2
+  for i in "${!found[@]}"; do
+    p=${found[$i]}
+    rel=${p#"$root"/}
+    kind=file
+    [[ -d $p ]] && kind=dir
+    printf '  %2d) [%-4s] %s\n' "$((i + 1))" "$kind" "$rel" >&2
+  done
+
+  if [[ ! -t 0 ]]; then
+    die "found sensitive paths above (run interactively to choose masks, pass --mask PATH, or pass --allow-sensitive)"
+  fi
+
+  cat >&2 <<'EOF'
+
+Options:
+  [m] mask all listed paths with empty read-only overlays (default)
+  [s] select which paths to mask (e.g. 1,3)
+  [a] allow all (expose without masking)
+  [q] quit
+EOF
+  printf 'Choice [M/s/a/q]: ' >&2
+  read -r choice || choice=q
+  case ${choice:-m} in
+    m|M)
+      mask_paths+=("${found[@]}")
+      ;;
+    s|S)
+      printf 'Numbers to mask (comma/space-separated, blank for none): ' >&2
+      read -r sel || sel=""
+      sel=${sel//,/ }
+      for tok in $sel; do
+        if [[ $tok =~ ^[0-9]+$ ]] && ((tok >= 1 && tok <= ${#found[@]})); then
+          mask_paths+=("${found[$((tok - 1))]}")
+        else
+          printf 'airlock: ignoring invalid selection: %s\n' "$tok" >&2
+        fi
+      done
+      ;;
+    a|A)
+      ;;
+    q|Q)
+      die "aborted"
+      ;;
+    *)
+      die "invalid choice: $choice"
+      ;;
+  esac
+}
+
+# Add a read-only empty overlay mount for host path $1 inside mount root $2 -> container $3.
+add_mask_mount() {
+  local src=$1 root=$2 dst_root=$3 rel dst existing
+  [[ $src == "$root"/* ]] || return 0
+  rel=${src#"$root"/}
+  dst=$dst_root/$rel
+  for existing in ${applied_masks[@]+"${applied_masks[@]}"}; do
+    is_within "$dst" "$existing" && return 0
+  done
+  applied_masks+=("$dst")
+  if [[ -d $src ]]; then
+    args+=(--mount "type=tmpfs,dst=$dst,readonly,tmpfs-size=0,tmpfs-mode=0555")
+  elif [[ -f $src || -e $src ]]; then
+    args+=(--mount "type=bind,src=/dev/null,dst=$dst,readonly")
+  fi
+}
+
+# Helper subcommands for managing running airlock containers.
+cmd_ps() {
+  "${docker[@]}" ps --filter "label=airlock=1" \
+    --format "table {{.Names}}\t{{.Status}}\t{{.Label \"airlock.workspace\"}}"
+}
+
+resolve_single_container() {
+  local names=() line
+  while IFS= read -r line; do
+    [[ -n $line ]] && names+=("$line")
+  done < <("${docker[@]}" ps --filter "label=airlock=1" --format "{{.Names}}")
+  case ${#names[@]} in
+    0) die "no running airlock containers" ;;
+    1) printf '%s\n' "${names[0]}" ;;
+    *)
+      printf 'airlock: multiple containers running; specify one:\n' >&2
+      printf '  %s\n' "${names[@]}" >&2
+      exit 1
+      ;;
+  esac
+}
+
+cmd_attach() {
+  local target=${1:-}
+  [[ -n $target ]] || target=$(resolve_single_container)
+  exec "${docker[@]}" attach "$target"
+}
+
+cmd_stop() {
+  local target=${1:-}
+  if [[ $target == --all ]]; then
+    local ids=() line
+    while IFS= read -r line; do
+      [[ -n $line ]] && ids+=("$line")
+    done < <("${docker[@]}" ps -q --filter "label=airlock=1")
+    ((${#ids[@]})) || { echo "airlock: no running containers"; return 0; }
+    "${docker[@]}" stop "${ids[@]}"
+    return
+  fi
+  [[ -n $target ]] || target=$(resolve_single_container)
+  "${docker[@]}" stop "$target"
+}
+
+detect_timezone() {
+  if [[ -n ${TZ:-} ]]; then
+    printf '%s\n' "$TZ"
+    return
+  fi
+  local tz
+  tz=$(readlink /etc/localtime 2>/dev/null || true)
+  if [[ $tz == */zoneinfo/* ]]; then
+    printf '%s\n' "${tz##*/zoneinfo/}"
+    return
+  fi
+  if [[ -f /etc/timezone ]]; then
+    tr -d '[:space:]' </etc/timezone
+    printf '\n'
+  fi
+}
+
+main() {
+  here=$(dirname "$(resolve_existing "${BASH_SOURCE[0]}")")
+  load_config
+
+  image=${AIRLOCK_IMAGE:-airlock}
+  state=${AIRLOCK_STATE:-$HOME/.local/share/airlock}
+  network=${AIRLOCK_NETWORK:-}
+  turbo=0
+  [[ ${AIRLOCK_TURBO:-0} == 1 ]] && turbo=1
+  remote=1
+  [[ ${AIRLOCK_LOCAL:-0} == 1 ]] && remote=0
+
+  # Management subcommands before flag parsing.
+  case ${1:-} in
+    ps)     init_runtime; shift; cmd_ps "$@"; exit ;;
+    attach) init_runtime; shift; cmd_attach "$@"; exit ;;
+    stop)   init_runtime; shift; cmd_stop "$@"; exit ;;
+  esac
+
+  folder="" shell=0 detach=0 allow_sensitive=0 allow_secure=0 do_build=0
+  reads=() raw_masks=() mask_paths=() applied_masks=() ports=() agy_args=()
+  while (($#)); do
+    case $1 in
+      -h|--help) usage; exit ;;
+      --version) echo "airlock $VERSION"; exit ;;
+      --build) do_build=1 ;;
+      --shell) shell=1 remote=0 ;;
+      --local) remote=0 ;;
+      --turbo) turbo=1 ;;
+      --ask) turbo=0 ;;
+      --image) [[ $# -ge 2 ]] || die "$1 needs an image name"; image=$2; shift ;;
+      --network) [[ $# -ge 2 ]] || die "$1 needs a network name"; network=$2; shift ;;
+      --allow-sensitive) allow_sensitive=1 ;;
+      --really-allow-access-to-secure-files) allow_secure=1 ;;
+      -d|--detach) detach=1 ;;
+      -r|--read) [[ $# -ge 2 ]] || die "$1 needs a folder"; reads+=("$2"); shift ;;
+      -m|--mask) [[ $# -ge 2 ]] || die "$1 needs a path"; raw_masks+=("$2"); shift ;;
+      -p|--port) [[ ${2:-} =~ ^[0-9]+$ ]] || die "$1 needs a port number"; ports+=("$2"); shift ;;
+      --) shift; agy_args=("$@"); break ;;
+      -*) die "unknown option $1 (agy's own options go after --)" ;;
+      *) [[ -z $folder ]] || die "only one writable folder; use -r for others"; folder=$1 ;;
+    esac
+    shift
+  done
+
+  init_runtime
+
+  if ((do_build)); then
+    build --pull --no-cache
+    exit
+  fi
+
+  if ((detach)); then
+    ((remote)) || die "-d needs Remote Control, so it does not work with --local or --shell"
+    [[ ${agy_args[0]:--} == -* ]] || die "-d does not work with subcommands such as ${agy_args[0]}"
+  fi
+  [[ $(id -u) != 0 ]] || die "run this as yourself; if docker needs root, use DOCKER=\"sudo docker\""
+
+  base_dir=$(resolve_existing "${folder:-.}") || die "no such folder: ${folder:-.}"
+  for m in ${raw_masks[@]+"${raw_masks[@]}"}; do
+    mask_paths+=("$(resolve_mask_path "$m" "$base_dir")")
+  done
+
+  dir=$(check_folder "$base_dir")
+  prompt_scan_masks "$dir"
+
+  mkdir -p "$state"
+  chmod 700 "$state"
+
+  name=$(basename "$dir" | LC_ALL=C tr -c 'a-zA-Z0-9_.\n-' '-')
+  # Hostnames allow fewer characters and at most 63 of them.
+  host=$(printf 'airlock-%s' "$name" | LC_ALL=C tr '_.' '--' | cut -c1-63 | sed 's/-*$//')
+
+  # Conversations started from the web or phone ignore the current directory. They
+  # open the folders listed in agy's project file, so list /workspace there. Every
+  # folder also gets a project of its own, which labels its conversations.
+  # NOTE(version-sensitive): Writes directly to agy's internal project JSON schema
+  # under ~/.gemini/config/projects/. May need updating if agy changes this format.
+  projects=$state/.gemini/config/projects
+  project=airlock-$(printf '%s' "$host" | cut -c9-)-$(printf '%s' "$dir" | cksum | cut -d' ' -f1)
+  write_project() {  # id, name
+    grep -qs '"file:///workspace"' "$projects/$1.json" && return
+    printf '{"id": "%s", "name": "%s", "projectResources": {"resources": [{"folderUri": "file:///workspace"}]}}\n' \
+      "$1" "$2" >"$projects/$1.json"
+  }
+  mkdir -p "$projects"
+  write_project default-cli-project "CLI Project"
+  write_project "$project" "$name"
+
+  container=airlock-$name-$$
+  args=(
+    run --rm -it --init
+    --name "$container" --hostname "$host"
+    --label "airlock=1"
+    --label "airlock.workspace=$dir"
+    --cap-drop ALL --security-opt no-new-privileges --pids-limit 2048
+    --mount "type=bind,src=$state,dst=/config"
+    --mount "type=bind,src=$dir,dst=/workspace"
+    --workdir /workspace
+    -e "TERM=${TERM:-xterm-256color}" -e "COLORTERM=${COLORTERM:-}"
+  )
+
+  if ((is_podman)); then
+    args+=(--userns=keep-id --security-opt label=disable)
+  else
+    args+=(--user "$(id -u):$(id -g)")
+  fi
+
+  [[ -n $network ]] && args+=(--network "$network")
+
+  if [[ -n ${AIRLOCK_DOCKER_ARGS:-} ]]; then
+    local extra_args=()
+    read -ra extra_args <<<"$AIRLOCK_DOCKER_ARGS"
+    args+=("${extra_args[@]}")
+  fi
+
+  # Git runs programs named in .git/hooks and .git/config. Keep both read-only, so
+  # nothing written in the container runs on the host at your next git command.
+  # Mounting .git on itself stops it being renamed out of the way.
+  if [[ -d $dir/.git && ! -L $dir/.git ]]; then
+    mkdir -p "$dir/.git/hooks"
+    args+=(
+      --mount "type=bind,src=$dir/.git,dst=/workspace/.git"
+      --mount "type=bind,src=$dir/.git/hooks,dst=/workspace/.git/hooks,readonly"
+    )
+    if [[ -f $dir/.git/config ]]; then
+      args+=(--mount "type=bind,src=$dir/.git/config,dst=/workspace/.git/config,readonly")
+    fi
+  fi
+
+  for m in ${mask_paths[@]+"${mask_paths[@]}"}; do
+    add_mask_mount "$m" "$dir" "/workspace"
+  done
+
+  for r in ${reads[@]+"${reads[@]}"}; do
+    r=$(check_folder "$r")
+    [[ $r/ != "$dir"/* && $dir/ != "$r"/* ]] || die "-r $r overlaps the writable folder"
+    prompt_scan_masks "$r"
+    args+=(--mount "type=bind,src=$r,dst=$r,readonly")
+    for m in ${mask_paths[@]+"${mask_paths[@]}"}; do
+      add_mask_mount "$m" "$r" "$r"
+    done
+  done
+  for p in ${ports[@]+"${ports[@]}"}; do
+    args+=(-p "127.0.0.1:$p:$p")
+  done
+
+  # Commit as whoever you are in this repo.
+  if git_name=$(git -C "$dir" config user.name 2>/dev/null); then
+    args+=(-e "GIT_AUTHOR_NAME=$git_name" -e "GIT_COMMITTER_NAME=$git_name")
+  fi
+  if git_email=$(git -C "$dir" config user.email 2>/dev/null); then
+    args+=(-e "GIT_AUTHOR_EMAIL=$git_email" -e "GIT_COMMITTER_EMAIL=$git_email")
+  fi
+
+  tz=$(detect_timezone || true)
+  [[ -z $tz ]] || args+=(-e "TZ=$tz")
+
+  ((shell)) && args+=(--entrypoint bash)
+
+  # Subcommands such as "login" get only the arguments you typed.
+  if ((!shell)) && [[ ${agy_args[0]:--} == -* ]]; then
+    defaults=(--project "$project")
+    ((remote)) && defaults+=(--remote-control)
+    if ((turbo)); then
+      defaults+=(--dangerously-skip-permissions)
+    else
+      echo "airlock: safe mode (agy will ask before running commands). Pass --turbo or set AIRLOCK_TURBO=1 to auto-approve." >&2
+    fi
+    agy_args=("${defaults[@]}" ${agy_args[@]+"${agy_args[@]}"})
+  fi
+
+  "${docker[@]}" image inspect "$image" >/dev/null 2>&1 || build
+  if ((!detach)); then
+    exec "${docker[@]}" "${args[@]}" "$image" ${agy_args[@]+"${agy_args[@]}"}
+  fi
+
+  # agy writes a new log file per start. Its session ID is the last part of the link.
+  # NOTE(version-sensitive): Relies on agy's internal log path and the exact
+  # "[remote-control-<id>] Connection status: Connected" log line format.
+  logs=$state/.gemini/antigravity-cli/log
+  old_logs=$(ls "$logs" 2>/dev/null || true)
+  "${docker[@]}" "${args[@]}" --detach "$image" "${agy_args[@]}" >/dev/null
+  echo "Started $container. Waiting for the web link..."
+  link=""
+  for ((i = 0; i < 30; i++)); do
+    sleep 1
+    [[ -n $("${docker[@]}" ps -q --filter "name=^$container\$") ]] ||
+      die "agy stopped right away. Run it without -d to see why."
+    for log in "$logs"/*.log; do
+      [[ -f $log ]] && ! grep -qxF "${log##*/}" <<<"$old_logs" && grep -qF "$project" "$log" || continue
+      id=$(sed -n 's/.*\[remote-control-\([0-9a-f-]*-v[0-9]*\)\] Connection status: Connected.*/\1/p' "$log" | tail -n 1)
+      [[ -z $id ]] || link=https://antigravity.google.com/r/$id
+    done
+    [[ -z $link ]] || break
+  done
+  echo
+  if [[ -n $link ]]; then
+    echo "  Open:    $link"
+  else
+    echo "  No link after 30 seconds. agy may be waiting for an answer, such as a sign-in: attach to see."
+  fi
+  echo "  Attach:  airlock attach $container   (Ctrl-P Ctrl-Q to leave)"
+  echo "  Stop:    airlock stop $container"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi
