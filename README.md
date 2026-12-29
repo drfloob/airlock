@@ -37,23 +37,39 @@ airlock . -- login --no-browser
 
 ### Launch a Session
 
+Start a Remote Control session for the current folder (safe mode: asks before running commands):
+
 ```bash
-# Start a Remote Control session for the current folder (safe mode: asks before running commands)
 airlock
+```
 
-# Start in turbo mode (--dangerously-skip-permissions) inside the sandbox
+Start in turbo mode (`--dangerously-skip-permissions`) inside the sandbox:
+
+```bash
 airlock --turbo ~/projects/my-app
+```
 
-# Run in the background and print the Remote Control web link
+Run in the background and print the Remote Control web link:
+
+```bash
 airlock -d --turbo ~/projects/my-app
+```
 
-# Expose a dev server port on localhost only
+Expose a dev server port on localhost only:
+
+```bash
 airlock -p 8000 ~/projects/my-app
+```
 
-# Also expose another folder read-only, and hide a specific file
+Also expose another folder read-only, and hide a specific file:
+
+```bash
 airlock -r ~/docs -m .env.local ~/projects/my-app
+```
 
-# Pass extra arguments directly to agy
+Pass extra arguments directly to `agy`:
+
+```bash
 airlock . -- --continue
 ```
 
