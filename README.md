@@ -145,6 +145,15 @@ scripts/build-standalone.sh
 bats tests/airlock.bats
 ```
 
+### Cutting a Release
+
+Update `VERSION` in [airlock](airlock), commit, and push a matching `v*` tag—GitHub Actions ([.github/workflows/release.yml](.github/workflows/release.yml)) will run tests, build the standalone `airlock` binary + `airlock.sha256`, and publish the GitHub Release automatically:
+
+```bash
+git tag v0.2.0
+git push origin v0.2.0
+```
+
 ## License
 
 [MIT](LICENSE) © 2026 Adam Heller
