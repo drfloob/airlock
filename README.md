@@ -10,9 +10,7 @@
 
 ## Quickstart
 
-### Install
-
-**Option 1 — Single-file release (no repo checkout needed):**
+Install `airlock` (single-file release, no repo checkout needed):
 
 ```bash
 curl -fsSL https://github.com/drfloob/airlock/releases/latest/download/airlock \
@@ -20,22 +18,17 @@ curl -fsSL https://github.com/drfloob/airlock/releases/latest/download/airlock \
 chmod +x ~/.local/bin/airlock
 ```
 
-**Option 2 — Clone and symlink:**
+Launch a detached Remote Control session in turbo mode (`--dangerously-skip-permissions`) inside the sandbox:
 
 ```bash
-git clone https://github.com/drfloob/airlock.git
-ln -s "$PWD/airlock/airlock" ~/.local/bin/airlock
+airlock -d --turbo ~/projects/my-app
 ```
 
-### First-Time Sign In
+On first run, `airlock` builds the local container image automatically using Google's official installer (with SHA-512 verification), walks you through signing in, and prints your Remote Control web link.
 
-The first run builds the local `airlock` container image automatically using Google's official installer (with SHA-512 verification):
+---
 
-```bash
-airlock login
-```
-
-(If you launch a detached session with `-d` before signing in, `airlock` will also run `airlock login` for you automatically.)
+## Commands
 
 ### Launch a Session
 
@@ -45,16 +38,10 @@ Start a Remote Control session for the current folder (safe mode: asks before ru
 airlock
 ```
 
-Start in turbo mode (`--dangerously-skip-permissions`) inside the sandbox:
+Start an interactive turbo session inside the sandbox:
 
 ```bash
 airlock --turbo ~/projects/my-app
-```
-
-Run in the background and print the Remote Control web link:
-
-```bash
-airlock -d --turbo ~/projects/my-app
 ```
 
 Expose a dev server port on localhost only:
@@ -83,12 +70,29 @@ airlock attach [container]  # re-attach (auto-selects if only one is running)
 airlock stop [container]    # stop a container (or: airlock stop --all)
 ```
 
-### Updating `agy`
+### Sign In & Updates
+
+Sign in without starting a workspace session:
+
+```bash
+airlock login
+```
 
 Inside the container, `/usr/local/bin/agy` is owned by root so the agent cannot overwrite it. To pull the newest `agy` release:
 
 ```bash
 airlock --build
+```
+
+---
+
+## Installing from Source
+
+Clone the repository and symlink `airlock` into your `PATH`:
+
+```bash
+git clone https://github.com/drfloob/airlock.git
+ln -s "$PWD/airlock/airlock" ~/.local/bin/airlock
 ```
 
 ---
@@ -119,6 +123,54 @@ USER node
 ```
 
 Build it (`docker build -t my-agy-go .`) and run `airlock --image my-agy-go` (or set `AIRLOCK_IMAGE=my-agy-go`).
+
+### Docker Compose
+
+To maintain persistent, project-specific Remote Control sessions on a home server without `docker.sock` or installing the `airlock` CLI on the host, use the published `ghcr.io/drfloob/airlock` image:
+
+```yaml
+services:
+  my-app:
+    image: ghcr.io/drfloob/airlock:latest
+    restart: unless-stopped
+    init: true
+    stdin_open: true
+    tty: true
+    user: "1000:1000"
+    hostname: my-app
+    environment:
+      AIRLOCK_TURBO: "1"
+      # GIT_AUTHOR_NAME: Your Name
+      # GIT_AUTHOR_EMAIL: you@example.com
+      # GIT_COMMITTER_NAME: Your Name
+      # GIT_COMMITTER_EMAIL: you@example.com
+    volumes:
+      - ${HOME}/.local/share/airlock:/config
+      - ${HOME}/projects/my-app:/workspace
+      # Security: protect host git hooks/config and mask secrets
+      - ${HOME}/projects/my-app/.git:/workspace/.git
+      - ${HOME}/projects/my-app/.git/hooks:/workspace/.git/hooks:ro
+      - ${HOME}/projects/my-app/.git/config:/workspace/.git/config:ro
+      - /dev/null:/workspace/.env:ro
+    # Security: drop privileges and cap processes
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 2048
+```
+
+First-time sign-in and launch:
+
+```bash
+mkdir -p ~/.local/share/airlock
+docker compose run --rm my-app login
+docker compose up -d
+```
+
+- **No redistributed `agy` binary:** On first start, the container downloads the latest `agy` via Google's official SHA-512-verified installer into `/config/.local/bin` (persisted in `~/.local/share/airlock` and shared across projects; override with `AIRLOCK_BIN_DIR` if you prefer a separate mount). Update anytime with `docker compose run --rm my-app update`.
+- **Automatic checks:** Before launching `agy`, the entrypoint verifies sign-in, registers `/workspace` as a project named after `hostname` (or `AIRLOCK_PROJECT`), and refuses to start if it finds unmasked non-empty sensitive files in `/workspace` (add `- /dev/null:/workspace/<file>:ro` or set `AIRLOCK_ALLOW_SENSITIVE=1`).
+- **Note:** Because the container runs as your non-root UID, `/config/.local/bin/agy` is owned by your UID rather than `root` (unlike local `airlock --build` images).
 
 ---
 

@@ -784,6 +784,7 @@ main() {
     --mount "type=bind,src=$state,dst=/config"
     --mount "type=bind,src=$dir,dst=/workspace"
     --workdir /workspace
+    -e "AIRLOCK_HOST_CLI=1"
     -e "TERM=${TERM:-xterm-256color}" -e "COLORTERM=${COLORTERM:-}"
   )
 

@@ -408,6 +408,66 @@ PY
   ! grep -q -- "--detach" "$log_calls"
 }
 
+@test "docker entrypoint blocks unmasked non-empty secrets, allows empty masks, and registers project" {
+  ws="$TEST_TMP/ws"
+  bin_dir="$TEST_TMP/bin"
+  mkdir -p "$ws/.aws" "$bin_dir"
+  cat >"$bin_dir/agy" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$1" == "login" && "$2" == "--status" ]]; then
+  exit 0
+fi
+printf 'AGY_ARGS:%s\n' "$*"
+EOF
+  chmod +x "$bin_dir/agy"
+
+  # Non-empty .env should be blocked
+  echo "SECRET=1" >"$ws/.env"
+  run env \
+    HOME="$AIRLOCK_STATE" \
+    AIRLOCK_BIN_DIR="$bin_dir" \
+    AIRLOCK_LISTS_DIR="$here/lists" \
+    AIRLOCK_WORKSPACE="$ws" \
+    AIRLOCK_PROJECT="my-app" \
+    AIRLOCK_TURBO=1 \
+    "$here/docker/entrypoint.sh"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *".env"* ]]
+
+  # Empty .env (simulating /dev/null mask) and empty .aws (simulating tmpfs mask) should pass
+  : >"$ws/.env"
+  run env \
+    HOME="$AIRLOCK_STATE" \
+    AIRLOCK_BIN_DIR="$bin_dir" \
+    AIRLOCK_LISTS_DIR="$here/lists" \
+    AIRLOCK_WORKSPACE="$ws" \
+    AIRLOCK_PROJECT="my-app" \
+    AIRLOCK_TURBO=1 \
+    "$here/docker/entrypoint.sh"
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"AGY_ARGS:--project airlock-my-app --remote-control --dangerously-skip-permissions"* ]]
+  [ -f "$AIRLOCK_STATE/.gemini/config/projects/airlock-my-app.json" ]
+  grep -q '"file:///workspace"' "$AIRLOCK_STATE/.gemini/config/projects/airlock-my-app.json"
+}
+
+@test "docker entrypoint passes --no-browser on login and respects AIRLOCK_HOST_CLI" {
+  bin_dir="$TEST_TMP/bin"
+  mkdir -p "$bin_dir"
+  cat >"$bin_dir/agy" <<'EOF'
+#!/usr/bin/env bash
+printf 'AGY_ARGS:%s\n' "$*"
+EOF
+  chmod +x "$bin_dir/agy"
+
+  run env HOME="$AIRLOCK_STATE" AIRLOCK_BIN_DIR="$bin_dir" "$here/docker/entrypoint.sh" login
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"AGY_ARGS:login --no-browser"* ]]
+
+  run env HOME="$AIRLOCK_STATE" AIRLOCK_BIN_DIR="$bin_dir" AIRLOCK_HOST_CLI=1 "$here/docker/entrypoint.sh" --custom-flag
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"AGY_ARGS:--custom-flag"* ]]
+}
+
 @test "embedded lists and Dockerfile stay in sync with source files" {
   out="$TEST_TMP/airlock.standalone"
   run "$BATS_TEST_DIRNAME/../scripts/build-standalone.sh" "$out"
