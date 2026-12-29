@@ -159,7 +159,9 @@ init_runtime() {
   else
     die "neither docker nor podman found in PATH (set DOCKER=... to specify one)"
   fi
-  if "${docker[@]}" --version 2>/dev/null | grep -qi podman; then
+  local ver
+  ver=$("${docker[@]}" --version 2>/dev/null || true)
+  if grep -qi podman <<<"$ver"; then
     is_podman=1
   fi
 }
@@ -287,6 +289,7 @@ embedded_dockerfile() {
   cat <<'EOF'
 FROM node:22-slim
 
+# hadolint ignore=DL3008
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl wget git openssh-client tzdata \
     ripgrep fd-find jq less vim-tiny procps file \
@@ -462,8 +465,8 @@ prompt_scan_masks() {
   for i in "${!found[@]}"; do
     p=${found[$i]}
     rel=${p#"$root"/}
-    kind=file
-    [[ -d $p ]] && kind=dir
+    kind="file"
+    [[ -d $p ]] && kind="dir"
     printf '  %2d) [%-4s] %s\n' "$((i + 1))" "$kind" "$rel" >&2
   done
 
@@ -775,7 +778,9 @@ main() {
     [[ -n $("${docker[@]}" ps -q --filter "name=^$container\$") ]] ||
       die "agy stopped right away. Run it without -d to see why."
     for log in "$logs"/*.log; do
-      [[ -f $log ]] && ! grep -qxF "${log##*/}" <<<"$old_logs" && grep -qF "$project" "$log" || continue
+      if [[ ! -f $log ]] || grep -qxF "${log##*/}" <<<"$old_logs" || ! grep -qF "$project" "$log"; then
+        continue
+      fi
       id=$(sed -n 's/.*\[remote-control-\([0-9a-f-]*-v[0-9]*\)\] Connection status: Connected.*/\1/p' "$log" | tail -n 1)
       [[ -z $id ]] || link=https://antigravity.google.com/r/$id
     done

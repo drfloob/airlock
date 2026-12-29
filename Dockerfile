@@ -1,5 +1,6 @@
 FROM node:22-slim
 
+# hadolint ignore=DL3008
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl wget git openssh-client tzdata \
     ripgrep fd-find jq less vim-tiny procps file \
