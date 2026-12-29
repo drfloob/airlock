@@ -9,6 +9,7 @@ usage() {
   cat <<'EOF'
 Usage:
   airlock [options] [folder] [-- agy arguments]
+  airlock login
   airlock ps
   airlock attach [container]
   airlock stop [container | --all]
@@ -35,6 +36,7 @@ Usage:
   -h, --help      this text
 
 Subcommands:
+  login           sign in to agy (no workspace folder mounted)
   ps              list running airlock containers
   attach [NAME]   attach to a running container (auto-selects if only one)
   stop [NAME]     stop a running container (or --all to stop every airlock)
@@ -43,7 +45,7 @@ The session also appears at https://antigravity.google.com and in the Antigravit
 app. Ctrl-P Ctrl-Q leaves it running without this terminal.
 
 First time, sign in:
-  airlock . -- login --no-browser
+  airlock login
 
 Examples:
   airlock ~/projects/my-app
@@ -568,6 +570,103 @@ cmd_stop() {
   "${docker[@]}" stop "$target"
 }
 
+# Run `agy login` in a minimal container (state mount only, no workspace needed).
+run_login() {
+  [[ $(id -u) != 0 ]] || die "run this as yourself; if docker needs root, use DOCKER=\"sudo docker\""
+  mkdir -p "$state" || return 1
+  chmod 700 "$state" || return 1
+
+  "${docker[@]}" image inspect "$image" >/dev/null 2>&1 || build || return 1
+
+  local login_args=(
+    run --rm --init
+    --cap-drop ALL --security-opt no-new-privileges --pids-limit 2048
+    --mount "type=bind,src=$state,dst=/config"
+    -e "TERM=${TERM:-xterm-256color}" -e "COLORTERM=${COLORTERM:-}"
+  )
+  if [[ -t 0 && -t 1 ]]; then
+    login_args+=(-it)
+  elif [[ -t 0 ]]; then
+    login_args+=(-i)
+  fi
+  if ((is_podman)); then
+    login_args+=(--userns=keep-id --security-opt label=disable)
+  else
+    login_args+=(--user "$(id -u):$(id -g)")
+  fi
+  [[ -n $network ]] && login_args+=(--network "$network")
+  if [[ -n ${AIRLOCK_DOCKER_ARGS:-} ]]; then
+    local extra_args=()
+    read -ra extra_args <<<"$AIRLOCK_DOCKER_ARGS"
+    login_args+=(${extra_args[@]+"${extra_args[@]}"})
+  fi
+
+  local agy_login_args=() add_no_browser=1 arg
+  (($#)) && agy_login_args=("$@")
+  for arg in ${agy_login_args[@]+"${agy_login_args[@]}"}; do
+    case $arg in
+      --no-browser|--status|-h|--help) add_no_browser=0 ;;
+    esac
+  done
+  if ((add_no_browser)); then
+    agy_login_args=(--no-browser ${agy_login_args[@]+"${agy_login_args[@]}"})
+  fi
+
+  "${docker[@]}" "${login_args[@]}" "$image" login ${agy_login_args[@]+"${agy_login_args[@]}"}
+}
+
+# Verify agy is signed in before starting a detached container (where the
+# interactive sign-in prompt would be hidden and Remote Control would never connect).
+# If not signed in and attached to a terminal, runs `airlock login` automatically.
+check_login() {
+  local check_args=(
+    run --rm
+    --cap-drop ALL --security-opt no-new-privileges --pids-limit 2048
+    --mount "type=bind,src=$state,dst=/config"
+  )
+  if ((is_podman)); then
+    check_args+=(--userns=keep-id --security-opt label=disable)
+  else
+    check_args+=(--user "$(id -u):$(id -g)")
+  fi
+  [[ -n $network ]] && check_args+=(--network "$network")
+  if [[ -n ${AIRLOCK_DOCKER_ARGS:-} ]]; then
+    local extra_args=()
+    read -ra extra_args <<<"$AIRLOCK_DOCKER_ARGS"
+    check_args+=(${extra_args[@]+"${extra_args[@]}"})
+  fi
+
+  local out rc=0
+  out=$("${docker[@]}" "${check_args[@]}" "$image" login --status </dev/null 2>&1) || rc=$?
+  ((rc == 0)) && return 0
+
+  # If an older or custom image doesn't support `login --status`, don't block startup.
+  if grep -qiE 'unknown flag|flag provided but not defined|unknown command' <<<"$out"; then
+    return 0
+  fi
+
+  if ((rc >= 125)); then
+    die "${out:-failed to check agy login status (exit $rc)}"
+  fi
+
+  if grep -qiE 'not signed in|not logged in' <<<"$out"; then
+    if [[ -t 0 && -t 1 ]]; then
+      echo "airlock: not signed in to agy; launching login..." >&2
+      run_login || die "login did not complete"
+      return 0
+    fi
+    printf 'airlock: not signed in to agy. Sign in first with:\n  airlock login\n' >&2
+    exit 1
+  fi
+
+  if [[ -n $out ]]; then
+    printf 'airlock: agy sign-in check failed: %s\nSign in with:\n  airlock login\n' "$out" >&2
+  else
+    printf 'airlock: not signed in to agy. Sign in first with:\n  airlock login\n' >&2
+  fi
+  exit 1
+}
+
 detect_timezone() {
   if [[ -n ${TZ:-} ]]; then
     printf '%s\n' "$TZ"
@@ -599,6 +698,7 @@ main() {
 
   # Management subcommands before flag parsing.
   case ${1:-} in
+    login)  init_runtime; shift; run_login "$@"; exit ;;
     ps)     init_runtime; shift; cmd_ps "$@"; exit ;;
     attach) init_runtime; shift; cmd_attach "$@"; exit ;;
     stop)   init_runtime; shift; cmd_stop "$@"; exit ;;
@@ -761,6 +861,8 @@ main() {
   if ((!detach)); then
     exec "${docker[@]}" "${args[@]}" "$image" ${agy_args[@]+"${agy_args[@]}"}
   fi
+
+  check_login
 
   # agy writes a new log file per start. Its session ID is the last part of the link.
   # NOTE(version-sensitive): Relies on agy's internal log path and the exact

@@ -145,6 +145,269 @@ EOF
   [[ "$output" == *"--turbo"* ]]
 }
 
+@test "airlock login mounts only state and passes --no-browser by default" {
+  log_calls="$TEST_TMP/docker-calls.log"
+  mock_docker="$TEST_TMP/mock-docker"
+  cat >"$mock_docker" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$log_calls"
+case "\$1" in
+  --version) echo "Docker version 27.0.0"; exit 0 ;;
+  image) exit 0 ;;
+  run) exit 0 ;;
+esac
+EOF
+  chmod +x "$mock_docker"
+
+  run env DOCKER="$mock_docker" "$BATS_TEST_DIRNAME/../airlock" login
+  [ "$status" -eq 0 ]
+  grep -q -- "dst=/config" "$log_calls"
+  ! grep -q -- "/workspace" "$log_calls"
+  grep -q -- "login --no-browser" "$log_calls"
+
+  : >"$log_calls"
+  run env DOCKER="$mock_docker" "$BATS_TEST_DIRNAME/../airlock" login --status
+  [ "$status" -eq 0 ]
+  grep -q -- "login --status" "$log_calls"
+  ! grep -q -- "--no-browser" "$log_calls"
+}
+
+@test "check_login fails with airlock login hint non-interactively when not signed in" {
+  mock_docker="$TEST_TMP/mock-docker"
+  cat >"$mock_docker" <<'EOF'
+#!/usr/bin/env bash
+echo "Error: not signed in; run 'agy login' to sign in" >&2
+exit 1
+EOF
+  chmod +x "$mock_docker"
+
+  docker=("$mock_docker")
+  is_podman=0
+  network=""
+  image="airlock"
+
+  run bash -c "source '$BATS_TEST_DIRNAME/../airlock'; docker=('$mock_docker'); is_podman=0; network=''; image='airlock'; state='$state'; check_login </dev/null"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"not signed in"* ]]
+  [[ "$output" == *"airlock login"* ]]
+}
+
+@test "check_login succeeds when agy login --status returns 0" {
+  mock_docker="$TEST_TMP/mock-docker"
+  cat >"$mock_docker" <<'EOF'
+#!/usr/bin/env bash
+echo "Signed in as user@example.com (Google OAuth)."
+exit 0
+EOF
+  chmod +x "$mock_docker"
+
+  docker=("$mock_docker")
+  is_podman=0
+  network=""
+  image="airlock"
+
+  run check_login
+  [ "$status" -eq 0 ]
+}
+
+@test "check_login ignores unsupported --status flag and surfaces runtime errors" {
+  mock_docker="$TEST_TMP/mock-docker"
+  cat >"$mock_docker" <<'EOF'
+#!/usr/bin/env bash
+echo "flag provided but not defined: -status" >&2
+exit 2
+EOF
+  chmod +x "$mock_docker"
+
+  docker=("$mock_docker")
+  is_podman=0
+  network=""
+  image="airlock"
+
+  run check_login
+  [ "$status" -eq 0 ]
+
+  cat >"$mock_docker" <<'EOF'
+#!/usr/bin/env bash
+echo "docker: Cannot connect to the Docker daemon" >&2
+exit 125
+EOF
+  chmod +x "$mock_docker"
+
+  run check_login
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"Cannot connect to the Docker daemon"* ]]
+  [[ "$output" != *"not signed in"* ]]
+}
+
+@test "detached mode aborts non-interactively when not signed in" {
+  proj="$HOME/proj"
+  mkdir -p "$proj"
+  log_calls="$TEST_TMP/docker-calls.log"
+  mock_docker="$TEST_TMP/mock-docker"
+  cat >"$mock_docker" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$log_calls"
+case "\$1" in
+  --version) echo "Docker version 27.0.0"; exit 0 ;;
+  image) exit 0 ;;
+  run)
+    if [[ " \$* " == *" login --status"* ]]; then
+      echo "Error: not signed in; run 'agy login' to sign in" >&2
+      exit 1
+    fi
+    exit 0
+    ;;
+esac
+EOF
+  chmod +x "$mock_docker"
+
+  run bash -c "DOCKER='$mock_docker' '$BATS_TEST_DIRNAME/../airlock' --turbo -d '$proj' </dev/null"
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"not signed in"* ]]
+  [[ "$output" == *"airlock login"* ]]
+  ! grep -q -- "--detach" "$log_calls"
+}
+
+@test "detached mode automatically runs login on a TTY then starts container" {
+  proj="$HOME/proj"
+  mkdir -p "$proj"
+  log_calls="$TEST_TMP/docker-calls.log"
+  mock_docker="$TEST_TMP/mock-docker"
+  cat >"$mock_docker" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$log_calls"
+case "\$1" in
+  --version) echo "Docker version 27.0.0"; exit 0 ;;
+  image) exit 0 ;;
+  ps) echo "container-id"; exit 0 ;;
+  run)
+    if [[ " \$* " == *" login --status"* ]]; then
+      echo "Error: not signed in; run 'agy login' to sign in" >&2
+      exit 1
+    elif [[ " \$* " == *" login --no-browser"* ]]; then
+      echo "Signed in!"
+      exit 0
+    elif [[ " \$* " == *" --detach "* ]]; then
+      mkdir -p "$AIRLOCK_STATE/.gemini/antigravity-cli/log"
+      proj_id=""
+      prev=""
+      for a in "\$@"; do
+        [[ \$prev == "--project" ]] && proj_id=\$a
+        prev=\$a
+      done
+      printf 'project=%s\n[remote-control-11111111-2222-3333-4444-555555555555-v2] Connection status: Connected\n' "\$proj_id" \
+        >"$AIRLOCK_STATE/.gemini/antigravity-cli/log/cli-new.log"
+      exit 0
+    fi
+    exit 0
+    ;;
+esac
+EOF
+  chmod +x "$mock_docker"
+
+  run python3 - "$mock_docker" "$BATS_TEST_DIRNAME/../airlock" "$proj" <<'PY'
+import os, pty, select, subprocess, sys
+mock_docker, airlock, proj = sys.argv[1:4]
+env = dict(os.environ, DOCKER=mock_docker)
+master, slave = pty.openpty()
+p = subprocess.Popen([airlock, "--turbo", "-d", proj], stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True)
+os.close(slave)
+out = bytearray()
+while True:
+    r, _, _ = select.select([master], [], [], 0.2)
+    if r:
+        try:
+            chunk = os.read(master, 4096)
+            if not chunk: break
+            out.extend(chunk)
+        except OSError:
+            break
+    if p.poll() is not None:
+        while True:
+            r, _, _ = select.select([master], [], [], 0.1)
+            if not r: break
+            try:
+                chunk = os.read(master, 4096)
+                if not chunk: break
+                out.extend(chunk)
+            except OSError:
+                break
+        break
+os.close(master)
+sys.stdout.write(out.decode("utf-8", "replace"))
+sys.exit(p.wait())
+PY
+  [ "$status" -eq 0 ]
+  [[ "$output" == *"launching login"* ]]
+  [[ "$output" == *"https://antigravity.google.com/r/11111111-2222-3333-4444-555555555555-v2"* ]]
+  grep -q -- "login --no-browser" "$log_calls"
+  grep -q -- "--detach" "$log_calls"
+}
+
+@test "detached mode aborts if interactive auto-login is cancelled" {
+  proj="$HOME/proj"
+  mkdir -p "$proj"
+  log_calls="$TEST_TMP/docker-calls.log"
+  mock_docker="$TEST_TMP/mock-docker"
+  cat >"$mock_docker" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$log_calls"
+case "\$1" in
+  --version) echo "Docker version 27.0.0"; exit 0 ;;
+  image) exit 0 ;;
+  run)
+    if [[ " \$* " == *" login --status"* ]]; then
+      echo "Error: not signed in; run 'agy login' to sign in" >&2
+      exit 1
+    elif [[ " \$* " == *" login --no-browser"* ]]; then
+      echo "Error: login cancelled: no authorization code was entered" >&2
+      exit 1
+    fi
+    exit 0
+    ;;
+esac
+EOF
+  chmod +x "$mock_docker"
+
+  run python3 - "$mock_docker" "$BATS_TEST_DIRNAME/../airlock" "$proj" <<'PY'
+import os, pty, select, subprocess, sys
+mock_docker, airlock, proj = sys.argv[1:4]
+env = dict(os.environ, DOCKER=mock_docker)
+master, slave = pty.openpty()
+p = subprocess.Popen([airlock, "--turbo", "-d", proj], stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True)
+os.close(slave)
+out = bytearray()
+while True:
+    r, _, _ = select.select([master], [], [], 0.2)
+    if r:
+        try:
+            chunk = os.read(master, 4096)
+            if not chunk: break
+            out.extend(chunk)
+        except OSError:
+            break
+    if p.poll() is not None:
+        while True:
+            r, _, _ = select.select([master], [], [], 0.1)
+            if not r: break
+            try:
+                chunk = os.read(master, 4096)
+                if not chunk: break
+                out.extend(chunk)
+            except OSError:
+                break
+        break
+os.close(master)
+sys.stdout.write(out.decode("utf-8", "replace"))
+sys.exit(p.wait())
+PY
+  [ "$status" -ne 0 ]
+  [[ "$output" == *"login did not complete"* ]]
+  grep -q -- "login --no-browser" "$log_calls"
+  ! grep -q -- "--detach" "$log_calls"
+}
+
 @test "embedded lists and Dockerfile stay in sync with source files" {
   out="$TEST_TMP/airlock.standalone"
   run "$BATS_TEST_DIRNAME/../scripts/build-standalone.sh" "$out"

@@ -32,8 +32,10 @@ ln -s "$PWD/airlock/airlock" ~/.local/bin/airlock
 The first run builds the local `airlock` container image automatically using Google's official installer (with SHA-512 verification):
 
 ```bash
-airlock . -- login --no-browser
+airlock login
 ```
+
+(If you launch a detached session with `-d` before signing in, `airlock` will also run `airlock login` for you automatically.)
 
 ### Launch a Session
 
