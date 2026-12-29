@@ -3,7 +3,7 @@
 # folder and nothing else of yours.
 set -euo pipefail
 
-VERSION="0.2.0"
+VERSION="0.1.0"
 
 usage() {
   cat <<'EOF'
